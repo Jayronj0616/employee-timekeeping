@@ -23,8 +23,10 @@ Tracking the multi-tenant SaaS rebuild described in `ARCHITECTURE.md`. Update th
 - `supabase/migrations/0001_saas_schema.sql` — run against the real project (`mbcrlilgosmuknafvshx`); all 5 tables + RLS + storage bucket confirmed live.
 - Owner account — live: `jayronj162001@gmail.com`.
 - End-to-end flow (owner → client → admin → kiosk → dashboard) — verified working against the real database, then cleaned up.
+- Pushed to `origin/main` (GitHub: `Jayronj0616/employee-timekeeping`).
+- **Deployed to Vercel production**: https://employee-timekeeping.vercel.app — env vars (`NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`) set and verified in the Vercel project (`jayronj0616s-projects/employee-timekeeping`), owner login re-checked live on the deployed URL after deploying.
 
-**The app is fully built and verified working.** Nothing left blocking; only the follow-ups below are worth a look if they matter to you.
+**The app is fully built, verified, and live.** Nothing left blocking; only the follow-ups below are worth a look if they matter to you.
 
 ## Known follow-ups (not blocking, revisit later if relevant)
 - Landing page product name "Presently" was picked with no branding input from you — say the word if you want something else.
