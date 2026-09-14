@@ -1,7 +1,3 @@
-import { supabase } from '@/lib/supabase'
-
-const STORAGE_BUCKET = 'time-log-photos'
-
 /**
  * Starts the device camera and attaches the stream to a video element.
  * Call this once when the kiosk page loads.
@@ -68,28 +64,4 @@ export function getLocation(): Promise<{ lat: number; lng: number }> {
       { enableHighAccuracy: true, timeout: 10000 }
     )
   })
-}
-
-/**
- * Uploads a captured photo blob to Supabase Storage and returns its public URL.
- */
-export async function uploadPhoto(
-  blob: Blob,
-  employeeId: string,
-  type: 'in' | 'out'
-): Promise<string> {
-  const timestamp = Date.now()
-  const fileName = `${employeeId}_${type}_${timestamp}.jpg`
-
-  const { error } = await supabase.storage
-    .from(STORAGE_BUCKET)
-    .upload(fileName, blob, {
-      contentType: 'image/jpeg',
-      upsert: false,
-    })
-
-  if (error) throw error
-
-  const { data } = supabase.storage.from(STORAGE_BUCKET).getPublicUrl(fileName)
-  return data.publicUrl
 }

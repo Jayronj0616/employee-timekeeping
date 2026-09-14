@@ -1,5 +1,5 @@
-import { supabase } from '@/lib/supabase'
-import { Employee, TimeLog, AttendanceStatus, Payroll } from '@/types'
+import { createClient } from '@/lib/supabase/client'
+import { TimeLog, AttendanceStatus, Payroll } from '@/types'
 
 const LATE_CUTOFF_MINUTES = 8 * 60 + 10  // 8:10 AM
 const WORK_START_MINUTES = 8 * 60         // 8:00 AM
@@ -7,15 +7,17 @@ const OVERTIME_START_MINUTES = 18 * 60    // 6:00 PM
 const LUNCH_START_MINUTES = 12 * 60       // 12:00 PM
 const LUNCH_END_MINUTES = 13 * 60         // 1:00 PM
 
-// Shared hours calculation used by dashboard and payroll
+// ── Pure PH-timezone / hours math — the single source of truth. ────────────
+// Import these rather than reimplementing hour or date logic elsewhere.
+
+export function toPhMinutes(iso: string): number {
+  const phString = new Date(iso).toLocaleString('en-US', { timeZone: 'Asia/Manila' })
+  const d = new Date(phString)
+  return d.getHours() * 60 + d.getMinutes()
+}
+
 export function calcHours(log: TimeLog | null): { regular: number; ot: number } {
   if (!log?.time_in || !log?.time_out) return { regular: 0, ot: 0 }
-
-  function toPhMinutes(iso: string) {
-    const phString = new Date(iso).toLocaleString('en-US', { timeZone: 'Asia/Manila' })
-    const d = new Date(phString)
-    return d.getHours() * 60 + d.getMinutes()
-  }
 
   const inMinutes = toPhMinutes(log.time_in)
   const outMinutes = toPhMinutes(log.time_out)
@@ -46,7 +48,7 @@ export function calcHours(log: TimeLog | null): { regular: number; ot: number } 
   }
 }
 
-function getPhilippineDateParts(date: Date) {
+export function getPhilippineDateParts(date: Date) {
   const phString = date.toLocaleString('en-US', { timeZone: 'Asia/Manila' })
   const phDate = new Date(phString)
   return {
@@ -55,7 +57,54 @@ function getPhilippineDateParts(date: Date) {
   }
 }
 
+export function getAttendanceStatus(timeIn: string | null): AttendanceStatus {
+  if (!timeIn) return 'absent'
+  const { minutesFromMidnight } = getPhilippineDateParts(new Date(timeIn))
+  return minutesFromMidnight > LATE_CUTOFF_MINUTES ? 'late' : 'on_time'
+}
+
+/** Returns Sunday–Saturday date strings for the week containing `date` */
+export function getPayrollWeekDates(date: Date): { weekStart: string; weekEnd: string; dates: string[] } {
+  const phString = date.toLocaleString('en-US', { timeZone: 'Asia/Manila' })
+  const phDate = new Date(phString)
+  const day = phDate.getDay() // 0 = Sunday
+
+  const sunday = new Date(phDate)
+  sunday.setDate(phDate.getDate() - day)
+
+  const dates = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(sunday)
+    d.setDate(sunday.getDate() + i)
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+  })
+
+  return { weekStart: dates[0], weekEnd: dates[6], dates }
+}
+
+export const OVERTIME_START = OVERTIME_START_MINUTES
+export const WORK_START = WORK_START_MINUTES
+
+// ── Admin-side operations ───────────────────────────────────────────────────
+// Run in Client Components via the browser Supabase client. RLS scopes every
+// read/write to the signed-in admin's own company_id automatically; inserts
+// still need company_id passed explicitly to satisfy the RLS `with check`.
+
+export async function createEmployee(
+  companyId: string,
+  fields: { name: string; pin: string; daily_rate: number }
+): Promise<import('@/types').Employee> {
+  const supabase = createClient()
+  const { data, error } = await supabase
+    .from('employees')
+    .insert({ ...fields, company_id: companyId, is_active: true })
+    .select()
+    .single()
+  if (error) throw error
+  return data as import('@/types').Employee
+}
+
 export async function softDeleteEmployee(employeeId: string): Promise<void> {
+  const supabase = createClient()
   const { error } = await supabase
     .from('employees')
     .update({ is_deleted: true })
@@ -63,147 +112,8 @@ export async function softDeleteEmployee(employeeId: string): Promise<void> {
   if (error) throw error
 }
 
-export async function verifyPin(pin: string): Promise<Employee | null> {
-  const { data, error } = await supabase
-    .from('employees')
-    .select('*')
-    .eq('is_active', true)
-    .eq('is_deleted', false)
-    .eq('pin', pin)
-    .maybeSingle()
-
-  if (error || !data) return null
-  return data as Employee
-}
-
-async function getNextDefaultPin(): Promise<string> {
-  const { data, error } = await supabase
-    .from('employees')
-    .select('pin')
-    .like('pin', '0%')
-
-  if (error || !data) return '0001'
-
-  // Filter pins that look like default ones (0001–0999)
-  const defaultPins = data
-    .map((e) => e.pin)
-    .filter((p: string) => /^0\d{3}$/.test(p))
-    .map((p: string) => parseInt(p, 10))
-
-  if (defaultPins.length === 0) return '0001'
-
-  const max = Math.max(...defaultPins)
-  const next = max + 1
-  return String(next).padStart(4, '0')
-}
-
-export async function findOrCreateEmployeeByName(name: string): Promise<Employee> {
-  const trimmedName = name.trim()
-
-  // Case-insensitive search using ilike
-  const { data, error } = await supabase
-    .from('employees')
-    .select('*')
-    .ilike('name', trimmedName)
-    .eq('is_active', true)
-    .eq('is_deleted', false)
-    .maybeSingle()
-
-  if (error) throw new Error('Failed to look up employee')
-
-  if (data) return data as Employee
-
-  // Not found — create new employee with next default pin
-  const defaultPin = await getNextDefaultPin()
-
-  const { data: newEmployee, error: insertError } = await supabase
-    .from('employees')
-    .insert({
-      name: trimmedName,
-      pin: defaultPin,
-      is_active: true,
-    })
-    .select()
-    .single()
-
-  if (insertError) throw new Error('Failed to create employee')
-  return newEmployee as Employee
-}
-
-export async function getTodayLog(employeeId: string): Promise<TimeLog | null> {
-  const { dateStr } = getPhilippineDateParts(new Date())
-
-  const { data, error } = await supabase
-    .from('time_logs')
-    .select('*')
-    .eq('employee_id', employeeId)
-    .eq('date', dateStr)
-    .eq('is_deleted', false)
-    .maybeSingle()
-
-  if (error) return null
-  return data as TimeLog | null
-}
-
-export async function recordTimeIn(
-  employeeId: string,
-  photoUrl: string,
-  location?: { lat: number; lng: number }
-): Promise<TimeLog> {
-  const { dateStr } = getPhilippineDateParts(new Date())
-
-  const { data, error } = await supabase
-    .from('time_logs')
-    .insert({
-      employee_id: employeeId,
-      date: dateStr,
-      time_in: new Date().toISOString(),
-      photo_in_url: photoUrl,
-      lat_in: location?.lat ?? null,
-      lng_in: location?.lng ?? null,
-    })
-    .select()
-    .single()
-
-  if (error) throw error
-  return data as TimeLog
-}
-
-export async function recordTimeOut(
-  logId: string,
-  photoUrl: string,
-  location?: { lat: number; lng: number }
-): Promise<TimeLog> {
-  const now = new Date()
-  const { minutesFromMidnight } = getPhilippineDateParts(now)
-
-  let isOvertime = false
-  let overtimeHours = 0
-
-  if (minutesFromMidnight > OVERTIME_START_MINUTES) {
-    overtimeHours = Number(((minutesFromMidnight - OVERTIME_START_MINUTES) / 60).toFixed(2))
-    isOvertime = true
-  }
-
-  const { data, error } = await supabase
-    .from('time_logs')
-    .update({
-      time_out: now.toISOString(),
-      photo_out_url: photoUrl,
-      is_overtime: isOvertime,
-      overtime_hours: overtimeHours,
-      lat_out: location?.lat ?? null,
-      lng_out: location?.lng ?? null,
-    })
-    .eq('id', logId)
-    .select()
-    .single()
-
-  if (error) throw error
-  return data as TimeLog
-}
-
 export async function softDeleteLog(logId: string): Promise<void> {
+  const supabase = createClient()
   const { error } = await supabase
     .from('time_logs')
     .update({ is_deleted: true })
@@ -211,10 +121,12 @@ export async function softDeleteLog(logId: string): Promise<void> {
   if (error) throw error
 }
 
-export async function softDeleteLogsByDate(dateStr: string): Promise<void> {
+export async function softDeleteLogsByDate(companyId: string, dateStr: string): Promise<void> {
+  const supabase = createClient()
   const { error } = await supabase
     .from('time_logs')
     .update({ is_deleted: true })
+    .eq('company_id', companyId)
     .eq('date', dateStr)
     .eq('is_deleted', false)
   if (error) throw error
@@ -225,12 +137,10 @@ export async function updateLogTimes(
   timeIn: string,
   timeOut: string | null
 ): Promise<TimeLog> {
+  const supabase = createClient()
   const now = new Date()
-  const phString = now.toLocaleString('en-US', { timeZone: 'Asia/Manila' })
-  const phDate = new Date(phString)
-  const dateStr = `${phDate.getFullYear()}-${String(phDate.getMonth() + 1).padStart(2, '0')}-${String(phDate.getDate()).padStart(2, '0')}`
+  const { dateStr } = getPhilippineDateParts(now)
 
-  // Reconstruct full ISO from time string (HH:mm) + today's date in PH
   function toISO(timeStr: string) {
     return new Date(`${dateStr}T${timeStr}:00+08:00`).toISOString()
   }
@@ -263,37 +173,14 @@ export async function updateLogTimes(
   return data as TimeLog
 }
 
-export function getAttendanceStatus(timeIn: string | null): AttendanceStatus {
-  if (!timeIn) return 'absent'
+// ── Payroll ───────────────────────────────────────────────────────────────
 
-  const { minutesFromMidnight } = getPhilippineDateParts(new Date(timeIn))
-  return minutesFromMidnight > LATE_CUTOFF_MINUTES ? 'late' : 'on_time'
-}
-
-// ── Payroll ───────────────────────────────────────────────────────────────────
-
-/** Returns Sunday–Saturday date strings for the week containing `date` */
-export function getPayrollWeekDates(date: Date): { weekStart: string; weekEnd: string; dates: string[] } {
-  const phString = date.toLocaleString('en-US', { timeZone: 'Asia/Manila' })
-  const phDate = new Date(phString)
-  const day = phDate.getDay() // 0 = Sunday
-
-  const sunday = new Date(phDate)
-  sunday.setDate(phDate.getDate() - day)
-
-  const dates = Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(sunday)
-    d.setDate(sunday.getDate() + i)
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-  })
-
-  return { weekStart: dates[0], weekEnd: dates[6], dates }
-}
-
-export async function getPayrollWeekLogs(weekStart: string, weekEnd: string): Promise<TimeLog[]> {
+export async function getPayrollWeekLogs(companyId: string, weekStart: string, weekEnd: string): Promise<TimeLog[]> {
+  const supabase = createClient()
   const { data, error } = await supabase
     .from('time_logs')
     .select('*')
+    .eq('company_id', companyId)
     .gte('date', weekStart)
     .lte('date', weekEnd)
     .eq('is_deleted', false)
@@ -303,6 +190,7 @@ export async function getPayrollWeekLogs(weekStart: string, weekEnd: string): Pr
 }
 
 export async function savePayroll(records: Omit<Payroll, 'id' | 'created_at' | 'employee'>[]): Promise<void> {
+  const supabase = createClient()
   for (const record of records) {
     const { error } = await supabase
       .from('payrolls')
@@ -311,21 +199,25 @@ export async function savePayroll(records: Omit<Payroll, 'id' | 'created_at' | '
   }
 }
 
-export async function getPayrollByWeek(weekStart: string): Promise<(Payroll & { employee: Employee })[]> {
+export async function getPayrollByWeek(companyId: string, weekStart: string): Promise<(Payroll & { employee: import('@/types').Employee })[]> {
+  const supabase = createClient()
   const { data, error } = await supabase
     .from('payrolls')
     .select('*, employee:employees(*)')
+    .eq('company_id', companyId)
     .eq('week_start', weekStart)
     .order('created_at', { ascending: true })
 
   if (error) throw error
-  return data as (Payroll & { employee: Employee })[]
+  return data as (Payroll & { employee: import('@/types').Employee })[]
 }
 
-export async function getPayrollWeekList(): Promise<string[]> {
+export async function getPayrollWeekList(companyId: string): Promise<string[]> {
+  const supabase = createClient()
   const { data, error } = await supabase
     .from('payrolls')
     .select('week_start')
+    .eq('company_id', companyId)
     .order('week_start', { ascending: false })
 
   if (error) throw error
